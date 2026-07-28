@@ -2,6 +2,8 @@
 
 import pandas as pd
 import numpy as np
+import re
+import itertools
 from pathlib import Path
 from scipy import stats
 from typing import Dict, List, Optional, Tuple, Callable
@@ -85,7 +87,7 @@ def report_cohens_d_comparison(
     Args:
         methods: List of method names to compare
         get_values_fn: Function(method, position, feature) -> value or None
-        metric_name: Name of metric for display (e.g., "efficiency", "|r|")
+        metric_name: Name of metric for display (e.g., "efficiency", "|ρ|")
         header_text: Optional header description
     """
     if header_text:
@@ -314,12 +316,93 @@ def filter_in_distribution(df: pd.DataFrame, in_distribution:bool = True) -> pd.
     else:
         return df[~mask].copy()
 
+def filter_max_audio_files(df: pd.DataFrame, max_audio_files: Optional[int] = None) -> pd.DataFrame:
+    """Keep only the first `max_audio_files` distinct audio_index values per model/dataset combo.
+
+    audio_index values are sorted before truncating so the subset kept is deterministic
+    across runs/methods.
+    """
+    if max_audio_files is None or 'audio_index' not in df.columns:
+        return df
+
+    df = df.copy()
+    n_before = len(df)
+
+    keep_indices = (
+        df.groupby(['model', 'dataset'])['audio_index']
+        .apply(lambda s: set(sorted(s.unique())[:max_audio_files]))
+    )
+
+    def keep_mask(row):
+        return row['audio_index'] in keep_indices.get((row['model'], row['dataset']), set())
+
+    df = df[df.apply(keep_mask, axis=1)]
+    print(f"Filtered to max {max_audio_files} audio files per model/dataset: {n_before} -> {len(df)} rows")
+    return df
+
+
+def attach_neuron_counts(df: pd.DataFrame, analysis_dir: Optional[Path] = None) -> pd.DataFrame:
+    if analysis_dir is None:
+        analysis_dir = Path(__file__).parent / "analysis_output"
+
+    cluster_path = analysis_dir / "cluster_activation_correlations.csv"
+    layer_path = analysis_dir / "layer_activation_correlations.csv"
+    if not cluster_path.exists() or not layer_path.exists():
+        return df
+
+    cluster_counts = pd.read_csv(cluster_path)
+    layer_counts = pd.read_csv(layer_path)
+
+    cross_layer_lookup = {
+        (r.model, r.dataset, r.section, r.cluster): r.n_neurons
+        for r in cluster_counts.itertuples()
+    }
+    layer_lookup = {
+        (r.model, r.dataset, r.cluster): r.n_neurons
+        for r in layer_counts.itertuples()
+    }
+
+    cluster_id_re = re.compile(r'^(early|middle|late)_(?:random_)?cluster(\d+)$')
+    percentage_re = re.compile(r'^(.+)_(\d+(?:\.\d+)?)pct$')
+
+    def lookup(row):
+        cluster_id = row['cluster_id']
+        if pd.isna(cluster_id):
+            return np.nan
+
+        method = row['selection_method']
+        if method in ('cross_layer_cluster', 'random_matched'):
+            match = cluster_id_re.match(cluster_id)
+            if not match:
+                return np.nan
+            section, cluster_num = match.groups()
+            return cross_layer_lookup.get(
+                (row['model'], row['dataset'], section, f"cluster_{cluster_num}"), np.nan
+            )
+
+        if method == 'random_percentage':
+            match = percentage_re.match(cluster_id)
+            if not match:
+                return np.nan
+            layer_name, pct = match.group(1), float(match.group(2))
+            total = layer_lookup.get((row['model'], row['dataset'], layer_name), np.nan)
+            return total * pct / 100 if not pd.isna(total) else np.nan
+
+        return np.nan
+
+    df = df.copy()
+    missing = df['n_neurons_affected'].isna() if 'n_neurons_affected' in df.columns else pd.Series(True, index=df.index)
+    df.loc[missing, 'n_neurons_affected'] = df.loc[missing].apply(lookup, axis=1)
+    return df
+
+
 def prepare_data(
     base_dir: Path,
     models: Optional[List[str]] = None,
     datasets: Optional[List[str]] = None,
     random_percentage: int = 100,
-    in_distribution: bool = None
+    in_distribution: bool = None,
+    max_audio_files: Optional[int] = None
 ) -> pd.DataFrame:
     """Load and prepare all experiment data."""
     print("Loading experiment data...")
@@ -327,9 +410,10 @@ def prepare_data(
 
     print(f"Loaded {len(df)} experiments")
     df = df.dropna(subset="scale_factor")
-    print("df.dropna(subset=\"scale_factor\")", df.shape)   
+    print("df.dropna(subset=\"scale_factor\")", df.shape)
     df = filter_by_model_dataset(df, models=models, datasets=datasets)
     print("filter_by_model_dataset", df.shape)
+    df = filter_max_audio_files(df, max_audio_files=max_audio_files)
     df = normalise_selection_method(df)
 
     #only keep 100% layers
@@ -343,6 +427,8 @@ def prepare_data(
     df = extract_position(df)
     if 'scale_factor' in df.columns:
         df['signed_distance'] = df['scale_factor'] - 1
+
+    df = attach_neuron_counts(df)
 
     if 'selection_method' in df.columns:
         print(f"Selection methods: {df['selection_method'].value_counts().to_dict()}")
@@ -362,6 +448,22 @@ def prepare_data(
             print(f"  {method}: {mean_neurons:.1f} ± {std_neurons:.1f} neurons "
                   f"(n={n_clusters} clusters/layers)")
 
+        if 'position' in df.columns:
+            print("\nAverage neurons per cluster/layer by method and section:")
+            for method in df['selection_method'].dropna().unique():
+                method_df = df[df['selection_method'] == method]
+                print(f"  {method}:")
+                for position in POSITIONS:
+                    pos_df = method_df[method_df['position'] == position]
+                    cluster_neurons = pos_df.groupby('cluster_id')['n_neurons_affected'].first()
+                    if len(cluster_neurons) == 0:
+                        continue
+                    mean_neurons = cluster_neurons.mean()
+                    std_neurons = cluster_neurons.std()
+                    n_clusters = len(cluster_neurons)
+                    print(f"    {position:<8s}: {mean_neurons:.1f} ± {std_neurons:.1f} neurons "
+                          f"(n={n_clusters} clusters/layers)")
+
     return df
 
 
@@ -373,45 +475,23 @@ def compute_controllability(
     subset_df: pd.DataFrame, 
     feature: str, 
     feature_std: Optional[float] = None
-) -> Tuple[float, float, float, float]:
-    """
-    Compute controllability and magnitude metrics for a neuron subset.
-    
-    Parameters
-    ----------
-    subset_df : pd.DataFrame
-        DataFrame containing scale_factor, delta_{feature} columns
-    feature : str
-        Name of the feature to analyse
-    feature_std : float, optional
-        Standard deviation of the feature for normalisation.
-        If None, magnitude is not standardised across features.
-    
-    Returns
-    -------
-    r : float
-        Pearson correlation between log(scale_factor) and delta (controllability)
-    p : float
-        p-value for the correlation
-    magnitude : float
-        Mean |delta| per unit log-scale intervention, standardised by feature_std
-    """
+) -> Tuple[float, float, float]:
     
     # Filter to scale bend type only
     scale_df = subset_df[subset_df['bend_type'] == 'scale'].copy()
     if len(scale_df) < 5:
-        return np.nan, np.nan, np.nan, np.nan
-    
+        return np.nan, np.nan, np.nan
+
     delta_col = f'delta_{feature}'
     if delta_col not in scale_df.columns or 'scale_factor' not in scale_df.columns:
-        return np.nan, np.nan, np.nan, np.nan
-    
+        return np.nan, np.nan, np.nan
+
     # Remove scale_factor == 1 (no intervention) and scale_factor <= 0 (can't log)
     valid = scale_df[['scale_factor', delta_col]].dropna()
     valid = valid[(valid['scale_factor'] != 1) & (valid['scale_factor'] > 0)]
-    
+
     if len(valid) < 5:
-        return np.nan, np.nan, np.nan, np.nan
+        return np.nan, np.nan, np.nan
     
     # Compute log-scaled signed distance (symmetric around 1)
     # log(2) = +0.69, log(0.5) = -0.69 (symmetric)
@@ -420,7 +500,7 @@ def compute_controllability(
     deltas = valid[delta_col]
     
     # Controllability: correlation between log(scale_factor) and delta
-    r, p = stats.pearsonr(log_distance, deltas)
+    r, p = stats.spearmanr(log_distance, deltas)
     
     # Magnitude: mean |delta| per unit log-scale intervention
     # This captures "how much effect per unit of scaling" 
@@ -440,25 +520,6 @@ def compute_efficiency(
     feature: str, 
     feature_std: Optional[float] = None
 ) -> float:
-    """
-    Compute efficiency = |standardised effect| / n_neurons_affected / |log(scale_factor)|.
-    
-    This captures "how much effect per neuron per unit of scaling intervention".
-    
-    Parameters
-    ----------
-    subset_df : pd.DataFrame
-        DataFrame containing scale_factor, delta_{feature}, n_neurons_affected columns
-    feature : str
-        Name of the feature to analyse
-    feature_std : float, optional
-        Standard deviation of the feature for normalisation.
-    
-    Returns
-    -------
-    efficiency : float
-        Mean standardised absolute effect per neuron per unit log-scale intervention
-    """
     
     if 'n_neurons_affected' not in subset_df.columns:
         return np.nan
@@ -735,6 +796,8 @@ def report_activation_vs_controllability(df):
     # =========================================================================
     print_section_header("CORRELATION: Activation vs Controllability/Magnitude BY METHOD")
     print("Does high activation correlation predict high controllability or magnitude?")
+    ##Looking at all the clusters or layers (model+dataset+section+cluster), compare the whole layers 
+    ##mean r against the whole layers controllability (feature matched)
     print()
 
     for method in ['cross_layer_cluster', 'whole_layer']:
@@ -751,7 +814,7 @@ def report_activation_vs_controllability(df):
             
             if len(feat_df) >= 5:
                 # Activation vs Controllability
-                corr_ctrl, p_ctrl = stats.pearsonr(
+                corr_ctrl, p_ctrl = stats.spearmanr(
                     feat_df['activation_corr'].abs(),
                     feat_df['controllability_r'].abs()
                 )
@@ -760,7 +823,7 @@ def report_activation_vs_controllability(df):
                 # Activation vs Magnitude
                 feat_df_mag = feat_df[feat_df['magnitude'].notna()]
                 if len(feat_df_mag) >= 5:
-                    corr_mag, p_mag = stats.pearsonr(
+                    corr_mag, p_mag = stats.spearmanr(
                         feat_df_mag['activation_corr'].abs(),
                         feat_df_mag['magnitude']
                     )
@@ -796,11 +859,11 @@ def report_activation_vs_controllability(df):
             ]
             
             if len(feat_df) >= 5:
-                corr_ctrl, p_ctrl = stats.pearsonr(
+                corr_ctrl, p_ctrl = stats.spearmanr(
                     feat_df['activation_corr'].abs(),
                     feat_df['controllability_r'].abs()
                 )
-                corr_mag, p_mag = stats.pearsonr(
+                corr_mag, p_mag = stats.spearmanr(
                     feat_df['activation_corr'].abs(),
                     feat_df['magnitude']
                 )
@@ -869,7 +932,7 @@ def _plot_activation_vs_controllability_by_method(results_df, output_dir):
                 
                 # Add correlation line
                 if len(feat_df) >= 5:
-                    corr, p = stats.pearsonr(
+                    corr, p = stats.spearmanr(
                         feat_df['activation_corr'].abs(),
                         feat_df['controllability_r'].abs()
                     )
@@ -901,7 +964,7 @@ def _plot_activation_vs_controllability_by_method(results_df, output_dir):
                 
                 # Add correlation line
                 if len(feat_df) >= 5:
-                    corr, p = stats.pearsonr(
+                    corr, p = stats.spearmanr(
                         feat_df['activation_corr'].abs(),
                         feat_df['magnitude']
                     )
@@ -926,24 +989,67 @@ def _plot_activation_vs_controllability_by_method(results_df, output_dir):
 
 
 
+def _print_mean_eml_table(all_results: List[Dict], methods: List[str], rank_by: str):
+
+    print_subsection_header("MEAN OF EARLY / MIDDLE / LATE (averaged per feature across positions)")
+
+    header = f"  {'Feature':<22s} |"
+    for m in methods:
+        header += f"  {m[:18]:^18s}  |"
+    print(header)
+
+    subheader = f"  {'':<22s} |"
+    for m in methods:
+        subheader += f"  {'|ρ|':>5s} {'Mag':>5s} {'Eff':>5s} |"
+    print(subheader)
+    print("  " + "-" * (24 + 21 * len(methods)))
+
+    for feature in AUDIO_FEATURES:
+        label = FEATURE_LABELS.get(feature, feature)[:22]
+        row = f"  {label:<22s} |"
+
+        for method in methods:
+            method_results = [r for r in all_results
+                             if r['method'] == method and r['feature'] == feature
+                             and r['rank_by'] == rank_by and r['position'] in POSITIONS]
+            mean_r = np.nanmean([abs(r['test_r']) for r in method_results])
+            mean_mag = np.nanmean([r['test_mag'] for r in method_results])
+            mean_eff = np.nanmean([r['test_eff'] for r in method_results])
+
+            if np.isnan(mean_r):
+                row += f"  {'n/a':>5s} {'n/a':>5s} {'n/a':>5s} |"
+            else:
+                r_str = f"{mean_r:.2f}"
+                mag_str = f"{mean_mag:.2f}" if not np.isnan(mean_mag) else "n/a"
+                eff_str = f"{mean_eff:.3f}" if not np.isnan(mean_eff) else "n/a"
+                row += f"  {r_str:>5s} {mag_str:>5s} {eff_str:>5s} |"
+
+        print(row)
+
+    # Mean row
+    row = f"  {'Mean':<22s} |"
+    for method in methods:
+        method_results = [r for r in all_results
+                         if r['method'] == method and r['rank_by'] == rank_by
+                         and r['position'] in POSITIONS]
+        mean_r = np.nanmean([abs(r['test_r']) for r in method_results])
+        mean_mag = np.nanmean([r['test_mag'] for r in method_results])
+        mean_eff = np.nanmean([r['test_eff'] for r in method_results])
+        row += f"  {mean_r:>5.2f} {mean_mag:>5.2f} {mean_eff:>5.3f} |"
+    print(row)
+    print()
+
+
 def report_best_of_k_validated(
     df: pd.DataFrame,
     methods: List[str],
     test_fraction: float = 0.3,
-    random_state: int = 42
+    random_state: int = 42,
+    min_neurons: int = 5
 ):
-    """
-    Report BEST-OF-K with train/test validation, selecting by both controllability and magnitude.
-
-    This mimics real-world usage: clusters are selected on training data,
-    then evaluated on held-out test data (new material).
-    
-    Reports two selection strategies:
-    - Select by controllability: "Which subset gives most predictable control?"
-    - Select by magnitude: "Which subset gives largest effects?"
-    """
     print_section_header("VALIDATED BEST-OF-K ANALYSIS (Train/Test Split)")
     print(f"Split: {100*(1-test_fraction):.0f}% train (selection) / {100*test_fraction:.0f}% test (evaluation)")
+    print(f"Excluding clusters/layers with fewer than {min_neurons} neurons from selection")
     print()
 
     p = POSITIONS.copy()
@@ -956,7 +1062,7 @@ def report_best_of_k_validated(
     # PART 1: SELECT BY CONTROLLABILITY
     # =========================================================================
     print_section_header("SELECTION BY CONTROLLABILITY")
-    print("Subsets selected for highest |r| on train data")
+    print("Subsets selected for highest |ρ| on train data")
     print("Reports: controllability and magnitude of that subset on test data")
     print()
 
@@ -970,7 +1076,7 @@ def report_best_of_k_validated(
 
         subheader = f"  {'':<22s} |"
         for m in methods:
-            subheader += f"  {'|r|':>5s} {'Mag':>5s} {'Eff':>5s} |"
+            subheader += f"  {'|ρ|':>5s} {'Mag':>5s} {'Eff':>5s} |"
         print(subheader)
         print("  " + "-" * (24 + 21 * len(methods)))
 
@@ -980,9 +1086,10 @@ def report_best_of_k_validated(
 
             for method in methods:
                 result = compute_best_of_k_validated(
-                    df, method, position, feature, 
+                    df, method, position, feature,
                     test_fraction, random_state,
-                    rank_by="controllability"
+                    rank_by="controllability",
+                    min_neurons=min_neurons
                 )
 
                 all_results.append({
@@ -997,7 +1104,8 @@ def report_best_of_k_validated(
                     'train_eff': result['train_eff'],
                     'test_eff': result['test_eff'],
                     'cluster': result['best_cluster'],
-                    'n_clusters': result['n_clusters']
+                    'n_clusters': result['n_clusters'],
+                    'cluster_size': result['best_cluster_size']
                 })
 
                 if np.isnan(result['test_r']):
@@ -1023,6 +1131,8 @@ def report_best_of_k_validated(
         print(row)
         print()
 
+    _print_mean_eml_table(all_results, methods, rank_by='controllability')
+
     # =========================================================================
     # PART 2: SELECT BY MAGNITUDE
     # =========================================================================
@@ -1041,7 +1151,7 @@ def report_best_of_k_validated(
 
         subheader = f"  {'':<22s} |"
         for m in methods:
-            subheader += f"  {'|r|':>5s} {'Mag':>5s} {'Eff':>5s} |"
+            subheader += f"  {'|ρ|':>5s} {'Mag':>5s} {'Eff':>5s} |"
         print(subheader)
         print("  " + "-" * (24 + 21 * len(methods)))
 
@@ -1051,9 +1161,10 @@ def report_best_of_k_validated(
 
             for method in methods:
                 result = compute_best_of_k_validated(
-                    df, method, position, feature, 
+                    df, method, position, feature,
                     test_fraction, random_state,
-                    rank_by="magnitude"
+                    rank_by="magnitude",
+                    min_neurons=min_neurons
                 )
 
                 all_results.append({
@@ -1068,7 +1179,8 @@ def report_best_of_k_validated(
                     'train_eff': result['train_eff'],
                     'test_eff': result['test_eff'],
                     'cluster': result['best_cluster'],
-                    'n_clusters': result['n_clusters']
+                    'n_clusters': result['n_clusters'],
+                    'cluster_size': result['best_cluster_size']
                 })
 
                 if np.isnan(result['test_mag']):
@@ -1094,7 +1206,40 @@ def report_best_of_k_validated(
         print(row)
         print()
 
+    _print_mean_eml_table(all_results, methods, rank_by='magnitude')
+
     results_df = pd.DataFrame(all_results)
+
+    # =========================================================================
+    # PART 2b: BEST-MATCH CLUSTER/LAYER SIZE BY SECTION
+    # =========================================================================
+    print_section_header("BEST-MATCH CLUSTER/LAYER SIZE BY SECTION")
+    print("Mean size (n_neurons_affected) of the cluster/layer selected as best-of-k on train data,")
+    print("averaged across audio features, broken down by method and section")
+    print()
+
+    for rank_by in ['controllability', 'magnitude']:
+        print_subsection_header(f"Selection by {rank_by}")
+        subset_df = results_df[results_df['rank_by'] == rank_by]
+
+        header = f"  {'Position':<10s} |"
+        for m in methods:
+            header += f"  {m[:18]:^18s}  |"
+        print(header)
+        print("  " + "-" * (12 + 21 * len(methods)))
+
+        for position in p:
+            row = f"  {position:<10s} |"
+            for method in methods:
+                sizes = subset_df[(subset_df['position'] == position) &
+                                   (subset_df['method'] == method)]['cluster_size'].dropna()
+                if len(sizes) == 0:
+                    row += f"  {'n/a':^18s}  |"
+                else:
+                    cell = f"{sizes.mean():.1f} (n={len(sizes)})"
+                    row += f"  {cell:^18s}  |"
+            print(row)
+        print()
 
     # =========================================================================
     # PART 3: SELECTION BIAS ANALYSIS
@@ -1206,7 +1351,7 @@ def report_best_of_k_validated(
                     if valid_rs:
                         best_r = max(valid_rs.values())
                         best_r_methods = [m for m, v in valid_rs.items() 
-                                         if abs(v - best_r) < 0.05]
+                                         if abs(v - best_r) < 0.02]
                         if len(best_r_methods) > 1:
                             ties_r += 1
                         else:
@@ -1218,7 +1363,7 @@ def report_best_of_k_validated(
                     if valid_mags:
                         best_mag = max(valid_mags.values())
                         best_mag_methods = [m for m, v in valid_mags.items() 
-                                           if abs(v - best_mag) < 0.05 * best_mag]
+                                           if abs(v - best_mag) < 0.02 * best_mag]
                         if len(best_mag_methods) > 1:
                             ties_mag += 1
                         else:
@@ -1263,7 +1408,7 @@ def report_best_of_k_validated(
         report_cohens_d_comparison(
             methods,
             get_test_r,
-            metric_name="|r| (test)",
+            metric_name="|ρ| (test)",
             header_text=f"EFFECT SIZES - CONTROLLABILITY (selected by {rank_by})"
         )
 
@@ -1274,7 +1419,9 @@ def report_best_of_k_validated(
             header_text=f"EFFECT SIZES - MAGNITUDE (selected by {rank_by})"
         )
 
-    _plot_controllability_comparison(results_df, methods)
+    for metric in ('r', 'mag'):
+        _plot_controllability_comparison(results_df, methods, metric)
+        _plot_controllability_pairwise(results_df, methods, metric)
 
     return results_df
 
@@ -1287,38 +1434,14 @@ def compute_best_of_k_validated(
     test_fraction: float = 0.3,
     random_state: int = 42,
     rank_by: str = "controllability",
-    feature_std: Optional[float] = None
+    feature_std: Optional[float] = None,
+    min_neurons: int = 5
 ):
-    """
-    Compute best-of-k with train/test split to avoid selection bias.
 
-    Mimics real-world usage: clusters are selected on training data,
-    then evaluated on held-out test data.
-
-    Split is done by audio_index to prevent leakage (same audio at different
-    scales stays together).
-
-    Args:
-        df: DataFrame with experiment data
-        method: Selection method to evaluate
-        position: Layer position ('early', 'middle', 'late', 'ALL')
-        feature: Audio feature to measure
-        test_fraction: Fraction of audio samples to hold out for testing
-        random_state: Random seed for reproducibility
-        rank_by: "controllability" or "magnitude" - which metric to use for selection
-        feature_std: Standard deviation of feature for normalisation.
-                    If None, will compute from the data.
-
-    Returns: Dict with keys:
-        - test_r, test_p, test_mag, test_eff: Metrics on held-out test data
-        - train_r, train_mag, train_eff: Metrics on training data
-        - best_cluster: ID of the cluster selected on training data
-        - n_clusters: Number of clusters evaluated
-    """
     result = {
         'test_r': np.nan, 'test_p': np.nan, 'test_mag': np.nan, 'test_eff': np.nan,
         'train_r': np.nan, 'train_mag': np.nan, 'train_eff': np.nan,
-        'best_cluster': None, 'n_clusters': 0
+        'best_cluster': None, 'n_clusters': 0, 'best_cluster_size': np.nan
     }
 
     # Filter to method/position
@@ -1358,7 +1481,12 @@ def compute_best_of_k_validated(
         if pd.isna(cluster_id):
             continue
         n_clusters += 1
-        
+
+        if 'n_neurons_affected' in cluster_df.columns:
+            n_neurons = cluster_df['n_neurons_affected'].iloc[0]
+            if pd.isna(n_neurons) or n_neurons < min_neurons:
+                continue
+
         r, p, mag = compute_controllability(cluster_df, feature, feature_std)
         eff = compute_efficiency(cluster_df, feature, feature_std)
 
@@ -1389,6 +1517,14 @@ def compute_best_of_k_validated(
     if best_cluster is None:
         return result
 
+    # Size (n_neurons_affected) of the selected cluster/layer
+    if 'n_neurons_affected' in method_pos_df.columns:
+        size_vals = method_pos_df.loc[
+            method_pos_df['cluster_id'] == best_cluster, 'n_neurons_affected'
+        ].dropna()
+        if len(size_vals) > 0:
+            result['best_cluster_size'] = size_vals.iloc[0]
+
     # EVALUATION: Measure that cluster on TEST data
     test_cluster_df = test_df[test_df['cluster_id'] == best_cluster]
     test_r, test_p, test_mag = compute_controllability(test_cluster_df, feature, feature_std)
@@ -1401,15 +1537,35 @@ def compute_best_of_k_validated(
 
     return result
 
-def _plot_controllability_comparison(results_df: pd.DataFrame, methods: List[str]):
-    """
-    Plot best-of-k controllability |r| (test data) across methods and positions.
-    Expects the results_df produced by report_best_of_k_validated.
-    """
-    positions_to_plot = POSITIONS + ['all']
+METHOD_DISPLAY_NAMES = {
+    'cross_layer': 'Cross Layer Clusters',
+    'random_cross_layer': 'Random Matched Clusters',
+    'random_percentage': 'Whole Layer',
+}
+METHOD_COLORS = {
+    'cross_layer': '#EF16CB',
+    'random_cross_layer': '#0080FF',
+    'random_percentage': '#00FF3C',
+}
+POSITION_TITLES = {'early': 'Early', 'middle': 'Middle', 'late': 'Late', 'all': 'All (Mean)'}
+POSITION_MARKERS = {'early': 'o', 'middle': 's', 'late': '^', 'all': 'D'}
 
-    # Use results selected by controllability
-    ctrl_df = results_df[results_df['rank_by'] == 'controllability']
+
+# metric -> (rank_by value, results_df column, display label, whether to abs the value)
+METRIC_CONFIG = {
+    'r': ('controllability', 'test_r', 'Controllability |ρ|', True),
+    'mag': ('magnitude', 'test_mag', 'Magnitude', False),
+}
+
+
+def _build_plot_data(results_df: pd.DataFrame, methods: List[str], metric: str = 'r') -> Dict:
+    """
+    Build {position: {method: array of values per AUDIO_FEATURES}} from best-of-k
+    results selected by the given metric ('r' for controllability, 'mag' for
+    magnitude), including an 'all' position that averages early/middle/late.
+    """
+    rank_by, value_col, _, use_abs = METRIC_CONFIG[metric]
+    sub_df = results_df[results_df['rank_by'] == rank_by]
 
     plot_data = {}
     for position in POSITIONS:
@@ -1417,34 +1573,40 @@ def _plot_controllability_comparison(results_df: pd.DataFrame, methods: List[str
         for method in methods:
             values = []
             for feature in AUDIO_FEATURES:
-                row = ctrl_df[
-                    (ctrl_df['position'] == position) &
-                    (ctrl_df['method'] == method) &
-                    (ctrl_df['feature'] == feature)
+                row = sub_df[
+                    (sub_df['position'] == position) &
+                    (sub_df['method'] == method) &
+                    (sub_df['feature'] == feature)
                 ]
-                r = row.iloc[0]['test_r'] if len(row) > 0 else np.nan
-                values.append(abs(r) if not np.isnan(r) else 0.0)
+                val = row.iloc[0][value_col] if len(row) > 0 else np.nan
+                if np.isnan(val):
+                    val = 0.0
+                elif use_abs:
+                    val = abs(val)
+                values.append(val)
             plot_data[position][method] = np.array(values)
 
     plot_data['all'] = {}
     for method in methods:
-        all_vals = (np.abs(plot_data['early'][method]) +
-                    np.abs(plot_data['middle'][method]) +
-                    np.abs(plot_data['late'][method])) / 3
+        all_vals = (plot_data['early'][method] +
+                    plot_data['middle'][method] +
+                    plot_data['late'][method]) / 3
         plot_data['all'][method] = all_vals
 
-    feature_labels = [FEATURE_LABELS.get(f, f) for f in AUDIO_FEATURES]
+    return plot_data
 
-    method_display_names = {
-        'cross_layer': 'Cross Layer Clusters',
-        'random_cross_layer': 'Random Matched Clusters',
-        'random_percentage': 'Whole Layer',
-    }
-    method_colors = {
-        'cross_layer': '#EF16CB',
-        'random_cross_layer': '#0080FF',
-        'random_percentage': '#00FF3C',
-    }
+
+def _plot_controllability_comparison(results_df: pd.DataFrame, methods: List[str], metric: str = 'r'):
+    """
+    Plot best-of-k controllability/magnitude (test data) across methods and positions.
+    Expects the results_df produced by report_best_of_k_validated.
+    """
+    positions_to_plot = POSITIONS + ['all']
+
+    plot_data = _build_plot_data(results_df, methods, metric)
+    _, _, metric_label, _ = METRIC_CONFIG[metric]
+
+    feature_labels = [FEATURE_LABELS.get(f, f) for f in AUDIO_FEATURES]
 
     fig, axes = plt.subplots(2, 2, figsize=(14, 10), sharey=True)
     axes = axes.flatten()
@@ -1452,13 +1614,13 @@ def _plot_controllability_comparison(results_df: pd.DataFrame, methods: List[str
     bar_width = 0.25
     x = np.arange(len(AUDIO_FEATURES))
 
-    position_titles = {'early': 'Early', 'middle': 'Middle', 'late': 'Late', 'all': 'All (Mean)'}
+    ymax = max(1.0, max(plot_data[p][m].max() for p in positions_to_plot for m in methods) * 1.05)
 
     for ax, position in zip(axes, positions_to_plot):
         for i, method in enumerate(methods):
-            values = np.abs(plot_data[position][method])
-            label = method_display_names.get(method, method) if ax is axes[0] else None
-            color = method_colors.get(method, f'C{i}')
+            values = plot_data[position][method]
+            label = METHOD_DISPLAY_NAMES.get(method, method) if ax is axes[0] else None
+            color = METHOD_COLORS.get(method, f'C{i}')
 
             ax.bar(
                 x + i * bar_width,
@@ -1468,28 +1630,100 @@ def _plot_controllability_comparison(results_df: pd.DataFrame, methods: List[str
                 color=color,
             )
 
-        ax.set_title(position_titles.get(position, position.title()))
+        ax.set_title(POSITION_TITLES.get(position, position.title()))
         ax.set_xticks(x + bar_width * (len(methods) - 1) / 2)
         ax.set_xticklabels(feature_labels, rotation=45, ha='right', fontsize=9)
         ax.axhline(0, color='black', linewidth=0.8)
-        ax.set_ylim(0, 1)
+        ax.set_ylim(0, ymax)
         ax.grid(axis='y', alpha=0.3)
 
-    axes[0].set_ylabel('Controllability |r|')
-    axes[2].set_ylabel('Controllability |r|')
+    axes[0].set_ylabel(metric_label)
+    axes[2].set_ylabel(metric_label)
     axes[0].legend(title='Method', frameon=False, loc='upper right')
 
     plt.tight_layout()
 
-    output_path = Path(__file__).parent / 'analysis_output' / 'controllability_comparison.png'
+    filename = 'controllability_comparison.png' if metric == 'r' else 'magnitude_comparison.png'
+    output_path = Path(__file__).parent / 'analysis_output' / filename
     plt.savefig(output_path, dpi=150, bbox_inches='tight')
-    print(f"\nSaved controllability comparison plot to: {output_path}")
+    print(f"\nSaved {metric_label.lower()} comparison plot to: {output_path}")
     plt.close()
 
-def report_size_controllability_correlation(df: pd.DataFrame, methods: List[str]):
+
+def _plot_controllability_pairwise(results_df: pd.DataFrame, methods: List[str], metric: str = 'r'):
+    """
+    Plot best-of-k controllability/magnitude (test data) as pairwise scatter plots,
+    one panel per pair of methods. Points on the diagonal indicate no
+    difference between the two methods.
+
+    Colour = audio feature, marker shape = position (early/middle/late/all).
+    Expects the results_df produced by report_best_of_k_validated.
+    """
+    plot_data = _build_plot_data(results_df, methods, metric)
+    _, _, metric_label, _ = METRIC_CONFIG[metric]
+    positions_to_plot = POSITIONS + ['all']
+
+    method_pairs = list(itertools.combinations(methods, 2))
+
+    cmap = plt.get_cmap('tab10')
+    feature_colors = {feature: cmap(i % 10) for i, feature in enumerate(AUDIO_FEATURES)}
+
+    axis_max = max(1.0, max(plot_data[p][m].max() for p in positions_to_plot for m in methods) * 1.05)
+
+    fig, axes = plt.subplots(1, len(method_pairs), figsize=(6 * len(method_pairs), 6))
+    if len(method_pairs) == 1:
+        axes = [axes]
+
+    for ax, (method_a, method_b) in zip(axes, method_pairs):
+        for position in positions_to_plot:
+            marker = POSITION_MARKERS.get(position, 'o')
+            xs = plot_data[position][method_a]
+            ys = plot_data[position][method_b]
+            colors = [feature_colors[feature] for feature in AUDIO_FEATURES]
+            ax.scatter(xs, ys, c=colors, marker=marker, s=70,
+                       edgecolors='black', linewidths=0.5, zorder=3)
+
+        ax.plot([0, axis_max], [0, axis_max], color='black', linestyle='--', linewidth=1, alpha=0.6, zorder=1)
+        ax.set_xlabel(f'{METHOD_DISPLAY_NAMES.get(method_a, method_a)}  {metric_label}')
+        ax.set_ylabel(f'{METHOD_DISPLAY_NAMES.get(method_b, method_b)}  {metric_label}')
+        ax.set_xlim(0, axis_max)
+        ax.set_ylim(0, axis_max)
+        ax.set_aspect('equal')
+        ax.grid(alpha=0.3)
+
+    feature_handles = [
+        Line2D([0], [0], marker='o', color='none', markerfacecolor=feature_colors[feature],
+               markeredgecolor='black', markeredgewidth=0.5, markersize=8,
+               label=FEATURE_LABELS.get(feature, feature))
+        for feature in AUDIO_FEATURES
+    ]
+    position_handles = [
+        Line2D([0], [0], marker=marker, color='none', markerfacecolor='grey',
+               markeredgecolor='black', markeredgewidth=0.5, markersize=8,
+               label=POSITION_TITLES.get(position, position.title()))
+        for position, marker in POSITION_MARKERS.items()
+    ]
+
+    fig.legend(handles=feature_handles, title='Feature', loc='upper left',
+               bbox_to_anchor=(1.0, 1.0), frameon=False)
+    fig.legend(handles=position_handles, title='Position', loc='upper left',
+               bbox_to_anchor=(1.0, 0.45), frameon=False)
+
+    fig.suptitle(f'Pairwise {metric_label.lower()} comparison across methods (test data)')
+    plt.tight_layout()
+
+    filename = 'controllability_pairwise.png' if metric == 'r' else 'magnitude_pairwise.png'
+    output_path = Path(__file__).parent / 'analysis_output' / filename
+    plt.savefig(output_path, dpi=150, bbox_inches='tight')
+    print(f"\nSaved {metric_label.lower()} pairwise comparison plot to: {output_path}")
+    plt.close()
+
+
+def report_size_controllability_correlation(df: pd.DataFrame, methods: List[str], min_neurons: int = 5):
     """Analyse correlation between cluster/layer size and controllability."""
     print_section_header("SIZE vs CONTROLLABILITY CORRELATION")
     print("Tests whether larger clusters/layers have higher |controllability|")
+    print(f"Excluding clusters/layers with fewer than {min_neurons} neurons")
     print()
 
     dfs = {}
@@ -1507,24 +1741,31 @@ def report_size_controllability_correlation(df: pd.DataFrame, methods: List[str]
                 continue
 
             n_neurons = cluster_df['n_neurons_affected'].iloc[0] if 'n_neurons_affected' in cluster_df.columns else np.nan
-            if pd.isna(n_neurons):
+            if pd.isna(n_neurons) or n_neurons < min_neurons:
                 continue
-
-            ctrl_values = []
+            print(cluster_id, position, n_neurons)
+            feature_ctrl = {}
             for feature in AUDIO_FEATURES:
                 r, _, _ = compute_controllability(cluster_df, feature)
                 if not np.isnan(r):
-                    ctrl_values.append(abs(r))
-
-            if ctrl_values:
-                max_ctrl = np.max(ctrl_values)
-                size_ctrl_pairs.append({
+                    feature_ctrl[feature] = abs(r)
+                    size_ctrl_pairs.append({
                     'cluster_id': cluster_id,
                     'position': position,
                     'n_neurons': n_neurons,
                     'selection_method': method,
-                    'max_abs_controllability': max_ctrl
-                })
+                    'mean_abs_controllability': abs(r),
+                    })
+
+            # if feature_ctrl:
+            #     size_ctrl_pairs.append({
+            #         'cluster_id': cluster_id,
+            #         'position': position,
+            #         'n_neurons': n_neurons,
+            #         'selection_method': method,
+            #         'mean_abs_controllability': np.mean(list(feature_ctrl.values())),
+            #         **{f'ctrl_{f}': feature_ctrl.get(f, np.nan) for f in AUDIO_FEATURES},
+            #     })
 
         if len(size_ctrl_pairs) < 5:
             print(f"    Insufficient data (n={len(size_ctrl_pairs)} clusters)")
@@ -1533,16 +1774,26 @@ def report_size_controllability_correlation(df: pd.DataFrame, methods: List[str]
         pairs_df = pd.DataFrame(size_ctrl_pairs)
         dfs[method] = pairs_df
 
-        r, p = stats.pearsonr(pairs_df['n_neurons'], pairs_df['max_abs_controllability'])
+        r, p = stats.spearmanr(pairs_df['n_neurons'], pairs_df['mean_abs_controllability'])
         sig = format_significance(p)
-        print(f"    Overall: r={r:+.3f}{sig} (n={len(pairs_df)} clusters)")
+        print(f"    Overall (mean across features): r={r:+.3f}{sig} (n={len(pairs_df)} clusters)")
 
         for position in POSITIONS:
             pos_df = pairs_df[pairs_df['position'] == position]
             if len(pos_df) >= 3:
-                r_pos, p_pos = stats.pearsonr(pos_df['n_neurons'], pos_df['max_abs_controllability'])
+                r_pos, p_pos = stats.spearmanr(pos_df['n_neurons'], pos_df['mean_abs_controllability'])
                 sig_pos = format_significance(p_pos)
                 print(f"      {position}: r={r_pos:+.3f}{sig_pos} (n={len(pos_df)})")
+
+        # print(f"    Per-feature breakdown:")
+        # for feature in AUDIO_FEATURES:
+        #     col = f'ctrl_{feature}'
+        #     feat_df = pairs_df[['n_neurons', col]].dropna()
+        #     if len(feat_df) < 3:
+        #         continue
+        #     r_f, p_f = stats.spearmanr(feat_df['n_neurons'], feat_df[col])
+        #     sig_f = format_significance(p_f)
+        #     print(f"      {feature}: r={r_f:+.3f}{sig_f} (n={len(feat_df)})")
 
         print(f"    Size range: {pairs_df['n_neurons'].min():.0f} - {pairs_df['n_neurons'].max():.0f} neurons")
         print()
@@ -1560,14 +1811,14 @@ def report_size_controllability_correlation(df: pd.DataFrame, methods: List[str]
         for pos, mk in marker_map.items():
             d = method_df[method_df["position"].str.lower() == pos]
             ax.scatter(
-                d["n_neurons"], d["max_abs_controllability"],
+                d["n_neurons"], d["mean_abs_controllability"],
                 s=70, marker=mk, color=color_map.get(method_name, "gray"),
                 alpha=0.85, edgecolor="white", linewidth=0.7
             )
 
     ax.set_xlabel("n_neurons")
-    ax.set_ylabel("max_abs_controllability")
-    ax.set_title("n_neurons vs max_abs_controllability\nColor=data source, Marker=position")
+    ax.set_ylabel("mean_abs_controllability")
+    ax.set_title("n_neurons vs mean_abs_controllability\nColor=data source, Marker=position")
 
     ax.set_xscale("log")
     x_ticks = np.logspace(1, np.log10(1600), 10)
@@ -1607,11 +1858,12 @@ def run_full_analysis(
     output_dir: Path,
     models: Optional[List[str]] = None,
     datasets: Optional[List[str]] = None,
-    random_percentage: int = 100
+    random_percentage: int = 100,
+    max_audio_files: Optional[int] = None
 ):
     """Run the complete neuron selection method analysis."""
     df = prepare_data(base_dir, models=models, datasets=datasets,
-                     random_percentage=random_percentage)
+                      random_percentage=random_percentage, max_audio_files=max_audio_files)
     # df_outdist = prepare_data(base_dir, models=models, datasets=datasets,
     #                   random_percentage=random_percentage, in_distribution=False)
     # df_indist = prepare_data(base_dir, models=models, datasets=datasets,
@@ -1620,15 +1872,20 @@ def run_full_analysis(
 
     methods = df['selection_method'].dropna().unique().tolist()
 
-    all_results_df = report_activation_vs_controllability(df)
+    #all_results_df = report_activation_vs_controllability(df)
+    # report_activation_vs_controllability(df_outdist)
+    # report_activation_vs_controllability(df_indist)
+    # print("all data")
     report_best_of_k_validated(df, methods, test_fraction=0.3)
+    # print("out dist data")
     # report_best_of_k_validated(df_outdist, methods, test_fraction=0.3)
+    # print("in dist data")
     # report_best_of_k_validated(df_indist, methods, test_fraction=0.3)
-    report_size_controllability_correlation(df, methods)
+    # report_size_controllability_correlation(df, methods)
 
 
 def main():
-    base_dir = Path(__file__).parent / "bending_experiments"
+    base_dir = Path(__file__).parent 
     output_dir = Path(__file__).parent / "analysis_output"
 
     models = ['drum_loops', 'strings', 'taylor_vocal']
@@ -1639,7 +1896,8 @@ def main():
         output_dir,
         models=models,
         datasets=datasets,
-        random_percentage=100
+        random_percentage=100,
+        max_audio_files=100
     )
 
 

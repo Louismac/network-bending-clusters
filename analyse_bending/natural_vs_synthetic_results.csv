@@ -1,0 +1,3 @@
+analysis,feature,metric,N,nat_median,syn_median,W,p
+natural_vs_synthetic,pitch,mean_r,84,0.19085176329576303,0.4550868970241704,3570.0,8.553276089142603e-16
+natural_vs_synthetic,bpm,mean_r,84,0.18440793542932227,0.6660666331335197,3570.0,8.553276089142603e-16

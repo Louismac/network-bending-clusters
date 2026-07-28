@@ -5,6 +5,7 @@ import soundfile as sf
 import torch
 import torch.nn as nn
 import torchaudio
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -23,11 +24,23 @@ class NetworkBender:
         # Store original weights
         self.original_weights = {}
 
-    @staticmethod
+        # Set for the duration of render_experiments() so forward_pass /
+        # save_raw_audio can hand disk writes to a worker thread and let the
+        # GPU move on to the next bend immediately. None => write inline.
+        self._io_pool: Optional[ThreadPoolExecutor] = None
+
+    def _write_wav(self, output_path: Path, audio_np: np.ndarray, sample_rate: int):
+        data = audio_np.T if audio_np.ndim > 1 else audio_np
+        if self._io_pool is not None:
+            self._io_pool.submit(sf.write, output_path, data, samplerate=sample_rate)
+        else:
+            sf.write(output_path, data, samplerate=sample_rate)
+
     def save_raw_audio(
+        self,
         audio: torch.Tensor,
         output_path: Path,
-        sample_rate: int = 48000
+        sample_rate: int = 44100
     ):
         """Save audio tensor directly to file without passing through model."""
         if isinstance(audio, torch.Tensor):
@@ -38,10 +51,7 @@ class NetworkBender:
         if audio_np.ndim == 3:
             audio_np = audio_np.squeeze(0)
 
-        if audio_np.ndim == 1:
-            sf.write(output_path, audio_np, samplerate=sample_rate)
-        else:
-            sf.write(output_path, audio_np.T, samplerate=sample_rate)
+        self._write_wav(output_path, audio_np, sample_rate)
 
     def forward_pass(self,
             analyser: RAVEActivationAnalyser,
@@ -71,11 +81,7 @@ class NetworkBender:
                 output = analyser.model(test_audio_device)
 
             audio_out = output.squeeze().cpu().numpy()
-
-            if audio_out.ndim == 1:
-                sf.write(output_path, audio_out, samplerate=48000)
-            else:
-                sf.write(output_path, audio_out.T, samplerate=48000)
+            self._write_wav(output_path, audio_out, sample_rate=44100)
 
     def add_noise(
         self,
@@ -271,7 +277,9 @@ class NetworkBender:
     ) -> None:
         """Render random_{layer}_{pct}pct_scale_{v}.wav for each layer × percentage."""
         for layer_name in available_layers:
-            total_neurons = len(analyser.cluster_results[layer_name].cluster_labels)
+            # Neuron count only — doesn't need within-layer clustering results,
+            # just the layer's own activation array (one column per neuron).
+            total_neurons = analyser.activation_records[layer_name].activations.shape[1]
             for percentage in neuron_percentages:
                 n_select = max(1, int(total_neurons * percentage / 100.0))
                 seed = hash(f'{audio_idx}_{layer_name}_{percentage}') % (2 ** 32)
@@ -301,7 +309,7 @@ class NetworkBender:
         scale_factors: List[float] = [0, 0.25, 0.5, 2, 4],
         neuron_percentages: List[int] = [25, 50, 75, 100],
         n_random_clusters: int = 6,
-        sample_rate: int = 48000,
+        sample_rate: int = 44100,
         resume: bool = True,
     ) -> None:
         """
@@ -342,56 +350,65 @@ class NetworkBender:
         print(f'\n{model_name}/{dataset_name}: rendering {len(audio_list)} samples '
               f'(starting at sample_{start_idx:04d})', flush=True)
 
-        for i, audio in enumerate(audio_list):
-            audio_idx = start_idx + i
-            print(f'  sample_{audio_idx:04d} ({i + 1}/{len(audio_list)})', flush=True)
+        # WAV writes (CPU/disk-bound) run on a worker pool so they overlap
+        # with the next GPU forward pass instead of blocking it. Torn down
+        # (waiting for all pending writes) before this call returns, so a
+        # resumed run never sees a file that's still mid-write.
+        self._io_pool = ThreadPoolExecutor(max_workers=4)
+        try:
+            for i, audio in enumerate(audio_list):
+                audio_idx = start_idx + i
+                print(f'  sample_{audio_idx:04d} ({i + 1}/{len(audio_list)})', flush=True)
 
-            sample_dir = output_base_dir / f'sample_{audio_idx:04d}'
-            sample_dir.mkdir(parents=True, exist_ok=True)
+                sample_dir = output_base_dir / f'sample_{audio_idx:04d}'
+                sample_dir.mkdir(parents=True, exist_ok=True)
 
-            # original + decoded
-            original_path = sample_dir / 'original.wav'
-            if not (resume and original_path.exists()):
-                self.save_raw_audio(audio, original_path, sample_rate)
+                # original + decoded
+                original_path = sample_dir / 'original.wav'
+                if not (resume and original_path.exists()):
+                    self.save_raw_audio(audio, original_path, sample_rate)
 
-            decoded_path = sample_dir / 'decoded.wav'
-            if not (resume and decoded_path.exists()):
-                self.forward_pass(analyser, audio, decoded_path)
+                decoded_path = sample_dir / 'decoded.wav'
+                if not (resume and decoded_path.exists()):
+                    self.forward_pass(analyser, audio, decoded_path)
 
-            # Real cross-layer cluster bends
-            self._render_cross_layer_bends(
-                analyser, audio, sample_dir,
-                clusters=cross_layer_clusters,
-                available_layers=available_layers,
-                scale_factors=scale_factors,
-                cluster_id_prefix='',
-                resume=resume,
-            )
+                # Real cross-layer cluster bends
+                self._render_cross_layer_bends(
+                    analyser, audio, sample_dir,
+                    clusters=cross_layer_clusters,
+                    available_layers=available_layers,
+                    scale_factors=scale_factors,
+                    cluster_id_prefix='',
+                    resume=resume,
+                )
 
-            # Random matched cross-layer bends (same structure, random neuron assignments)
-            random_clusters = self.generate_random_cross_layer_clusters(
-                cross_layer_clusters=cross_layer_clusters,
-                analyser=analyser,
-                n_random_clusters=n_random_clusters,
-                seed=audio_idx,
-            )
-            self._render_cross_layer_bends(
-                analyser, audio, sample_dir,
-                clusters=random_clusters,
-                available_layers=available_layers,
-                scale_factors=scale_factors,
-                cluster_id_prefix='random_',
-                resume=resume,
-            )
+                # Random matched cross-layer bends (same structure, random neuron assignments)
+                random_clusters = self.generate_random_cross_layer_clusters(
+                    cross_layer_clusters=cross_layer_clusters,
+                    analyser=analyser,
+                    n_random_clusters=n_random_clusters,
+                    seed=audio_idx,
+                )
+                self._render_cross_layer_bends(
+                    analyser, audio, sample_dir,
+                    clusters=random_clusters,
+                    available_layers=available_layers,
+                    scale_factors=scale_factors,
+                    cluster_id_prefix='random_',
+                    resume=resume,
+                )
 
-            # Random percentage bends
-            self._render_random_percentage_bends(
-                analyser, audio, sample_dir,
-                audio_idx=audio_idx,
-                available_layers=available_layers,
-                neuron_percentages=neuron_percentages,
-                scale_factors=scale_factors,
-                resume=resume,
-            )
+                # Random percentage bends
+                self._render_random_percentage_bends(
+                    analyser, audio, sample_dir,
+                    audio_idx=audio_idx,
+                    available_layers=available_layers,
+                    neuron_percentages=neuron_percentages,
+                    scale_factors=scale_factors,
+                    resume=resume,
+                )
+        finally:
+            self._io_pool.shutdown(wait=True)
+            self._io_pool = None
 
         print(f'Done: {model_name}/{dataset_name}', flush=True)

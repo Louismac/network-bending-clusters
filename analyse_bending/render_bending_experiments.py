@@ -12,17 +12,24 @@ Does NOT run any audio analysis — run analyse_rendered_audio.py afterwards.
 
 from __future__ import annotations
 
-import pickle
+import sys
 import warnings
 from pathlib import Path
 
 import gin
 import numpy as np
 
+# Repo root (one level up) and its dataset/ subdir hold audio_dataset.py,
+# rave_activation_clustering.py etc. — make them importable regardless of cwd.
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_REPO_ROOT))
+sys.path.insert(0, str(_REPO_ROOT / 'dataset'))
+
 from rave import RAVE
 from audio_dataset import AudioDataset
 from rave_activation_clustering import RAVEActivationAnalyser
 from networkbender import NetworkBender
+from get_correlations_clusters import convert_channels, load_balanced_datasets
 
 warnings.filterwarnings('ignore')
 
@@ -31,15 +38,26 @@ warnings.filterwarnings('ignore')
 # Config
 # ---------------------------------------------------------------------------
 
-HOME = Path('/home/louis/Documents/notebooks/rave-activations/RAVE-activations-2025')
+HOME = _REPO_ROOT 
+
+RESULTS_ROOT = HOME / 'results_44100' / '6_cluster'
+
+BENDING_OUTPUT_ROOT = HOME / "bending_output_44100"
+BENDING_OUTPUT_ROOT.mkdir(exist_ok=True, parents=True)
+
+# Same balanced, 500-per-feature dataset cache get_correlations_clusters.py
+# uses to produce RESULTS_ROOT, so the audio rendered here is drawn from
+# exactly the population the clusters were fit on.
+BALANCED_CACHE_DIR = RESULTS_ROOT.parent.parent / 'cache' / '500_pitch_100_bpm_4_sc_4_sb_4'
 
 MODELS = ['strings', 'drum_loops', 'taylor_vocal']
 
 SCALE_FACTORS      = [0, 0.25, 0.5, 2, 4]
-NEURON_PERCENTAGES = [25, 50, 75, 100]
+# SCALE_FACTORS      = [1]
+NEURON_PERCENTAGES = [100]
 N_RANDOM_CLUSTERS  = 6
-NUM_SAMPLES        = 20
-SAMPLE_RATE        = 48000
+NUM_SAMPLES        = 100
+SAMPLE_RATE        = 44100
 DEVICE             = 'cuda'
 
 
@@ -65,77 +83,46 @@ def _get_analyser(model_name: str) -> RAVEActivationAnalyser:
 # Dataset loading
 # ---------------------------------------------------------------------------
 
-def _save_cache(path: Path, audio_list, metadata_list):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, 'wb') as f:
-        pickle.dump({'audio_list': audio_list, 'metadata_list': metadata_list}, f)
-    print(f'  Cached → {path}')
+_DATASET_KEYS = ('strings', 'drum_loops', 'vocals')
+# _DATASET_KEYS = ('vocals',)
 
 
-def _load_cache(path: Path):
-    if not path.exists():
-        return None, None
-    with open(path, 'rb') as f:
-        d = pickle.load(f)
-    print(f'  Loaded from cache: {path}')
-    return d['audio_list'], d['metadata_list']
-
-
-def load_datasets() -> dict[str, tuple]:
-    cache_dir = HOME / 'cache'
-    cache_dir.mkdir(exist_ok=True, parents=True)
-
-    def _extract_pitched(audio_list, metadata_list):
-        return AudioDataset.extract_pitched_segments(
-            audio_list, metadata_list,
-            segment_duration=0.1, sample_rate=SAMPLE_RATE,
-            fmin=80.0, fmax=800.0,
-        )
-
-    audio, meta = _load_cache(cache_dir / 'strings_dataset.pkl')
-    if audio is None:
-        audio, meta = AudioDataset.select_strings(
-            '/home/louis/Documents/datasets/string_loops', 100, channels=2)
-        audio, meta = _extract_pitched(audio, meta)
-        _save_cache(cache_dir / 'strings_dataset.pkl', audio, meta)
-
-    drums_audio, drums_meta = _load_cache(cache_dir / 'drums_dataset.pkl')
-    if drums_audio is None:
-        drums_audio, drums_meta = AudioDataset.select_drums(
-            '/home/louis/Documents/datasets/drum_loops', 100, channels=2)
-        drums_audio, drums_meta = _extract_pitched(drums_audio, drums_meta)
-        _save_cache(cache_dir / 'drums_dataset.pkl', drums_audio, drums_meta)
-
-    stim_audio, stim_meta = _load_cache(cache_dir / 'stimuli_dataset.pkl')
-    if stim_audio is None:
-        stim_audio, stim_meta = AudioDataset.generate_test_dataset(channels=2)
-        stim_audio, stim_meta = _extract_pitched(stim_audio, stim_meta)
-        _save_cache(cache_dir / 'stimuli_dataset.pkl', stim_audio, stim_meta)
-
-    voc_audio, voc_meta = _load_cache(cache_dir / 'vocals_dataset.pkl')
-    if voc_audio is None:
-        voc_audio, voc_meta = AudioDataset.select_vocals_from_csv(
-            HOME / 'taylor_extras/dataset_analysis', 100, channels=2)
-        voc_audio, voc_meta = _extract_pitched(voc_audio, voc_meta)
-        _save_cache(cache_dir / 'vocals_dataset.pkl', voc_audio, voc_meta)
-
-    return {
-        'strings':    (audio,       meta),
-        'drum_loops': (drums_audio, drums_meta),
-        'stimuli':    (stim_audio,  stim_meta),
-        'vocals':     (voc_audio,   voc_meta),
-    }
+def load_datasets() -> dict[str, dict]:
+    """
+    Load the same balanced, 500-per-feature datasets get_correlations_clusters.py
+    uses (merged/deduplicated per dataset via load_balanced_datasets), so the
+    audio rendered here matches the population the clusters in RESULTS_ROOT
+    were fit on. Each value is {'audio_list', 'metadata_list', 'feature_indices'}.
+    """
+    datasets_dict = load_balanced_datasets(BALANCED_CACHE_DIR)
+    missing = set(_DATASET_KEYS) - set(datasets_dict)
+    if missing:
+        print(f'  WARNING: no balanced cache found for {sorted(missing)} '
+              f'under {BALANCED_CACHE_DIR}')
+    return datasets_dict
 
 
 # ---------------------------------------------------------------------------
 # Sample selection (deterministic)
 # ---------------------------------------------------------------------------
 
-def _select_samples(audio_list, metadata_list, model_name, dataset_name, n):
+def _full_window_audio(audio, meta, sample_rate):
+    target_dur = meta.get('chunk_duration', meta.get('duration', 4.0))
+    current_dur = audio.shape[-1] / sample_rate
+    if current_dur >= target_dur - 1e-3:
+        return audio
+    channels = audio.shape[0] if audio.dim() > 1 else 1
+    full = AudioDataset.load_full_window(meta, sample_rate=sample_rate, channels=channels)
+    return full if full is not None else audio
+
+
+def _select_samples(audio_list, metadata_list, model_name, dataset_name, n, sample_rate=SAMPLE_RATE):
     seed = hash(f'{model_name}_{dataset_name}') % (2 ** 32)
     np.random.seed(seed)
     indices = np.random.permutation(len(audio_list))[:n]
-    return [audio_list[i] for i in indices], [metadata_list[i] for i in indices]
+    sel_audio = [_full_window_audio(audio_list[i], metadata_list[i], sample_rate) for i in indices]
+    sel_meta  = [metadata_list[i] for i in indices]
+    return sel_audio, sel_meta
 
 
 # ---------------------------------------------------------------------------
@@ -144,7 +131,7 @@ def _select_samples(audio_list, metadata_list, model_name, dataset_name, n):
 
 def run_experiments(
     models: list[str],
-    datasets: dict[str, tuple],
+    datasets: dict[str, dict],
     num_samples: int = NUM_SAMPLES,
     skip_models: set[str] | None = None,
     skip_datasets: set[str] | None = None,
@@ -162,27 +149,38 @@ def run_experiments(
         analyser = _get_analyser(model_name)
         bender   = NetworkBender(analyser.model, device=DEVICE)
 
-        for dataset_name, (audio_list, metadata_list) in datasets.items():
+        for dataset_name, dataset in datasets.items():
             if skip_datasets and dataset_name in skip_datasets:
                 print(f'  Skipping dataset: {dataset_name}')
                 continue
 
-            results_dir          = HOME / 'results' / model_name / dataset_name
-            cross_layer_path     = results_dir / 'cross_layer_clustering_results.json'
-            bending_output_dir   = HOME / 'bending_experiments' / model_name / dataset_name
+            audio_list, metadata_list = dataset['audio_list'], dataset['metadata_list']
+
+            results_dir          = RESULTS_ROOT / model_name / dataset_name
+            cross_layer_path     = results_dir / 'cross_layer_clustering_results_all_neurons.json'
+            bending_output_dir   = BENDING_OUTPUT_ROOT / model_name / dataset_name
 
             if not results_dir.exists():
                 print(f'  WARNING: no results dir for {model_name}/{dataset_name}, skipping')
                 continue
 
-            try:
-                analyser.load_cluster_results(str(results_dir))
-            except Exception as e:
-                print(f'  ERROR loading cluster results: {e}')
-                continue
-
             audio_sel, meta_sel = _select_samples(
                 audio_list, metadata_list, model_name, dataset_name, num_samples)
+
+            if resume:
+                n_existing = len(list(bending_output_dir.glob('sample_*'))) if bending_output_dir.exists() else 0
+                if n_existing >= len(audio_sel):
+                    print(f'  {model_name}/{dataset_name}: {n_existing} samples already rendered, '
+                          f'nothing new (requested {num_samples}) — skipping')
+                    continue
+                if n_existing:
+                    print(f'  {model_name}/{dataset_name}: {n_existing} existing, '
+                          f'rendering {len(audio_sel) - n_existing} new')
+                audio_sel = audio_sel[n_existing:]
+                meta_sel  = meta_sel[n_existing:]
+
+            model_channels = getattr(analyser.model, 'n_channels', 1)
+            audio_sel = convert_channels(audio_sel, model_channels)
 
             try:
                 bender.render_experiments(

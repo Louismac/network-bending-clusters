@@ -22,7 +22,7 @@ import soundfile as sf
 
 warnings.filterwarnings('ignore')
 
-SAMPLE_RATE = 48000
+SAMPLE_RATE = 44100
 
 # Models with no pitched content — skip CREPE for these
 NO_PITCH_MODELS = {'drum_loops'}
@@ -85,6 +85,7 @@ def analyze_pitch_crepe(
         model_capacity='small',
         step_size=step_size,
         viterbi=True,
+        verbose=0,
     )
 
     valid = confidence >= confidence_threshold
@@ -341,8 +342,24 @@ def analyse_combination(
         print(f'  No sample dirs found in {combo_dir}')
         return pd.DataFrame()
 
+    existing_df = None
+    already_done = set()
+    if output_path.exists():
+        existing_df = pd.read_csv(output_path)
+        if 'audio_index' in existing_df.columns:
+            already_done = set(existing_df['audio_index'].unique())
+
+    new_sample_dirs = [
+        d for d in sample_dirs
+        if int(d.name.split('_')[1]) not in already_done
+    ]
+
+    if not new_sample_dirs:
+        print(f'  {model}/{dataset}: {len(sample_dirs)} samples, all already analysed — skipping')
+        return existing_df if existing_df is not None else pd.DataFrame()
+
     do_pitch = analyse_pitch and model not in NO_PITCH_MODELS and dataset not in NO_PITCH_DATASETS
-    print(f'  {model}/{dataset}: {len(sample_dirs)} samples  pitch={do_pitch}', flush=True)
+    print(f'  {model}/{dataset}: {len(new_sample_dirs)} new samples of {len(sample_dirs)} total  pitch={do_pitch}', flush=True)
 
     neuron_count_lookup = _build_neuron_count_lookup(combo_dir)
     if neuron_count_lookup:
@@ -355,7 +372,7 @@ def analyse_combination(
                 process_sample_dir, d, model, dataset, analyse_pitch,
                 random_percentages, neuron_count_lookup or None,
             ): d
-            for d in sample_dirs
+            for d in new_sample_dirs
         }
         for i, fut in enumerate(as_completed(futures), 1):
             d = futures[fut]
@@ -363,13 +380,13 @@ def analyse_combination(
                 all_rows.extend(fut.result())
             except Exception as e:
                 print(f'  ERROR in {d.name}: {e}')
-            if i % 5 == 0 or i == len(sample_dirs):
-                print(f'    {i}/{len(sample_dirs)} samples done', flush=True)
+            if i % 5 == 0 or i == len(new_sample_dirs):
+                print(f'    {i}/{len(new_sample_dirs)} new samples done', flush=True)
 
-    df = pd.DataFrame(all_rows)
+    new_df = pd.DataFrame(all_rows)
 
-    if scale_only and 'bend_type' in df.columns:
-        df = df[df['bend_type'] == 'scale'].copy()
+    if scale_only and 'bend_type' in new_df.columns:
+        new_df = new_df[new_df['bend_type'] == 'scale'].copy()
 
     # Librosa deltas (out - decoded)
     for feat in [
@@ -378,12 +395,17 @@ def analyse_combination(
         'rms_energy_mean', 'rms_energy_std', 'zero_crossing_rate_mean',
     ]:
         out_col, dec_col = f'out_{feat}', f'decoded_{feat}'
-        if out_col in df.columns and dec_col in df.columns:
-            df[f'delta_{feat}'] = df[out_col] - df[dec_col]
+        if out_col in new_df.columns and dec_col in new_df.columns:
+            new_df[f'delta_{feat}'] = new_df[out_col] - new_df[dec_col]
+
+    if existing_df is not None and len(existing_df):
+        df = pd.concat([existing_df, new_df], ignore_index=True)
+    else:
+        df = new_df
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(output_path, index=False)
-    print(f'  Saved {len(df)} rows → {output_path}')
+    print(f'  Saved {len(df)} rows ({len(new_df)} new) → {output_path}')
     return df
 
 
@@ -421,11 +443,6 @@ def run(
     for model, dataset, combo_dir in combos:
         output_path = output_dir / model / dataset / 'audio_analysis_results.csv'
 
-        if output_path.exists():
-            print(f'  {model}/{dataset}: already exists, skipping (delete to re-run)')
-            all_dfs.append(pd.read_csv(output_path))
-            continue
-
         df = analyse_combination(
             combo_dir, model, dataset, output_path,
             n_workers=n_workers,
@@ -446,12 +463,12 @@ def run(
 
 
 if __name__ == '__main__':
-    home = Path('/home/louis/Documents/notebooks/rave-activations/RAVE-activations-2025')
+    home = Path('/home/louis/Documents/notebooks/rave-wip/network-bending-clusters/bending_output_44100')
 
     run(
-        bending_experiments_dir=home / 'bending_experiments',
-        output_dir=home / 'bending_experiments',
-        n_workers=6,
+        bending_experiments_dir=home ,
+        output_dir=home,
+        n_workers=14,
         scale_only=True,           # set False to include noise bends
         analyse_pitch=True,        # set False to skip CREPE (much faster)
         random_percentages={100},
