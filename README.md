@@ -1,4 +1,18 @@
-# Find the Neurons, Control the Feature? Selection Strategies for Network Bending Audio Models}
+# Find the Neurons, Control the Feature? Selection Strategies for Network Bending Audio Models
+
+## Proceedings of the 7th Conference on AI Music Creativity (AIMC 2026), Berlin, Germany, September 16th-18th
+
+Louis McCallum
+CCI
+University of the Arts, London
+London, UK
+l.mccallum@arts.ac.uk
+
+Mick Grierson
+CCI
+University of the Arts, London
+London, UK
+m.grierson@arts.ac.uk
 
 ## Data 
 
